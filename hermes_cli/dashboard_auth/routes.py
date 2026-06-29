@@ -29,6 +29,7 @@ from hermes_cli.dashboard_auth import (
     get_provider,
     list_providers,
 )
+from hermes_cli.dashboard_auth.provisioning import provision_dashboard_session
 from hermes_cli.dashboard_auth.audit import AuditEvent, audit_log
 from hermes_cli.dashboard_auth.base import (
     InvalidCodeError,
@@ -47,6 +48,8 @@ from hermes_cli.dashboard_auth.cookies import (
 from hermes_cli.dashboard_auth.login_page import render_login_html
 
 _log = logging.getLogger(__name__)
+
+LOCAL_ACCOUNTS_PROVIDER = "local_accounts"
 
 router = APIRouter()
 
@@ -303,6 +306,7 @@ async def auth_callback(
             code_verifier=verifier,
             redirect_uri=_redirect_uri(request),
         )
+        session = provision_dashboard_session(session)
     except InvalidCodeError as e:
         audit_log(
             AuditEvent.LOGIN_FAILURE,
@@ -442,6 +446,14 @@ class _PasswordLoginBody(BaseModel):
     next: str = ""
 
 
+class _RegisterBody(BaseModel):
+    username: str
+    password: str
+    email: str
+    phone: str | None = None
+    next: str = ""
+
+
 @router.post("/auth/password-login", name="auth_password_login")
 async def auth_password_login(request: Request, body: _PasswordLoginBody):
     """Authenticate a username/password against a password provider.
@@ -513,6 +525,96 @@ async def auth_password_login(request: Request, body: _PasswordLoginBody):
     audit_log(
         AuditEvent.LOGIN_SUCCESS,
         provider=body.provider,
+        user_id=session.user_id,
+        email=session.email,
+        org_id=session.org_id,
+        ip=ip,
+    )
+
+    expires_in = max(60, session.expires_at - int(time.time()))
+    landing = _validate_post_login_target(body.next) or "/"
+    resp = JSONResponse({"ok": True, "next": landing})
+    set_session_cookies(
+        resp,
+        access_token=session.access_token,
+        refresh_token=session.refresh_token,
+        access_token_expires_in=expires_in,
+        use_https=detect_https(request),
+        prefix=_prefix(request),
+    )
+    return resp
+
+
+@router.post("/auth/register", name="auth_register")
+async def auth_register(request: Request, body: _RegisterBody):
+    """Create a local account and mint a dashboard session.
+
+    Mirrors ``/auth/password-login`` but calls ``UserService.create_user``
+    through the ``local_accounts`` provider. Only available when that provider
+    is registered.
+    """
+    ip = _client_ip(request)
+    if _password_rate_limited(ip):
+        audit_log(
+            AuditEvent.LOGIN_FAILURE,
+            provider=LOCAL_ACCOUNTS_PROVIDER,
+            reason="rate_limited",
+            ip=ip,
+        )
+        raise HTTPException(
+            status_code=429,
+            detail="Too many login attempts. Try again shortly.",
+        )
+
+    provider = get_provider(LOCAL_ACCOUNTS_PROVIDER)
+    if provider is None or not getattr(provider, "supports_password", False):
+        audit_log(
+            AuditEvent.LOGIN_FAILURE,
+            provider=LOCAL_ACCOUNTS_PROVIDER,
+            reason="registration_unavailable",
+            ip=ip,
+        )
+        raise HTTPException(status_code=404, detail="Registration is not available")
+
+    username = body.username.strip()
+    email = body.email.strip()
+    password = body.password
+    if not username or not email or not password:
+        raise HTTPException(status_code=400, detail="All fields are required")
+    if len(password) < 6:
+        raise HTTPException(
+            status_code=400,
+            detail="Password must be at least 6 characters",
+        )
+
+    try:
+        session = provider.register_user(
+            username=username,
+            password=password,
+            email=email,
+            phone=(body.phone or "").strip() or None,
+        )
+    except ValueError as exc:
+        message = str(exc)
+        if "Username already exists" in message:
+            raise HTTPException(status_code=409, detail="Username already taken")
+        if "Email already exists" in message:
+            raise HTTPException(status_code=409, detail="Email already in use")
+        raise HTTPException(status_code=400, detail="Registration failed")
+    except NotImplementedError:
+        raise HTTPException(status_code=500, detail="Provider misconfigured")
+    except ProviderError as e:
+        audit_log(
+            AuditEvent.LOGIN_FAILURE,
+            provider=LOCAL_ACCOUNTS_PROVIDER,
+            reason="provider_unreachable",
+            ip=ip,
+        )
+        raise HTTPException(status_code=503, detail=f"Provider unreachable: {e}")
+
+    audit_log(
+        AuditEvent.LOGIN_SUCCESS,
+        provider=LOCAL_ACCOUNTS_PROVIDER,
         user_id=session.user_id,
         email=session.email,
         org_id=session.org_id,
@@ -611,7 +713,11 @@ async def api_auth_ws_ticket(request: Request):
     # don't load the ticket store.
     from hermes_cli.dashboard_auth.ws_tickets import TTL_SECONDS, mint_ticket
 
-    ticket = mint_ticket(user_id=sess.user_id, provider=sess.provider)
+    ticket = mint_ticket(
+        user_id=sess.user_id,
+        provider=sess.provider,
+        org_id=sess.org_id,
+    )
     audit_log(
         AuditEvent.WS_TICKET_MINTED,
         provider=sess.provider,

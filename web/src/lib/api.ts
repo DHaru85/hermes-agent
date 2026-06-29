@@ -249,6 +249,42 @@ export async function buildWsUrl(
   return `${proto}//${window.location.host}${BASE}${path}?${qs}`;
 }
 
+const MANAGEMENT_PROFILE_KEY = "hermes.managementProfile";
+
+/** Profile selected for cross-profile session reads in the dashboard. */
+export function getManagementProfile(): string | undefined {
+  if (typeof window === "undefined") return undefined;
+  try {
+    const value = sessionStorage.getItem(MANAGEMENT_PROFILE_KEY);
+    return value?.trim() ? value.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function setManagementProfile(profile: string | undefined): void {
+  try {
+    if (profile?.trim()) {
+      sessionStorage.setItem(MANAGEMENT_PROFILE_KEY, profile.trim());
+    } else {
+      sessionStorage.removeItem(MANAGEMENT_PROFILE_KEY);
+    }
+  } catch {
+    /* privacy mode / SSR */
+  }
+}
+
+export function appendProfileParam(url: string, profile?: string): string {
+  if (!profile?.trim()) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}profile=${encodeURIComponent(profile.trim())}`;
+}
+
+export function profileQuery(profile?: string): string {
+  if (!profile?.trim()) return "";
+  return `?profile=${encodeURIComponent(profile.trim())}`;
+}
+
 export const api = {
   getStatus: () => fetchJSON<StatusResponse>("/api/status"),
   /**
@@ -272,21 +308,80 @@ export const api = {
     fetchJSON<AuthMeResponse>("/api/auth/me", undefined, {
       allowUnauthorized: true,
     }),
+  getAuthProviders: () =>
+    fetchJSON<AuthProvidersResponse>("/api/auth/providers", undefined, {
+      allowUnauthorized: true,
+    }),
   logout: () =>
     fetch(`${BASE}/auth/logout`, {
       method: "POST",
       credentials: "include",
     }).then((r) => {
-      // /auth/logout returns 302 → /login. Follow that with a full-page
-      // navigation rather than letting fetch() opaquely consume the
-      // redirect — the SPA needs to leave the protected area.
-      window.location.assign("/login");
+      window.location.assign("/user/login");
       return r;
     }),
-  getSessions: (limit = 20, offset = 0) =>
-    fetchJSON<PaginatedSessions>(`/api/sessions?limit=${limit}&offset=${offset}`),
-  getSessionMessages: (id: string) =>
-    fetchJSON<SessionMessagesResponse>(`/api/sessions/${encodeURIComponent(id)}/messages`),
+  passwordLogin: async (body: {
+    provider: string;
+    username: string;
+    password: string;
+    next?: string;
+  }) => {
+    const res = await fetch(`${BASE}/auth/password-login`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const detail = await res.json().catch(() => ({}));
+      throw new Error(
+        typeof detail.detail === "string" ? detail.detail : "Invalid credentials",
+      );
+    }
+    const data = (await res.json()) as { ok?: boolean; next?: string };
+    return data.next || "/";
+  },
+  register: async (body: {
+    username: string;
+    password: string;
+    email: string;
+    phone?: string;
+  }) => {
+    const res = await fetch(`${BASE}/auth/register`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const detail = await res.json().catch(() => ({}));
+      throw new Error(
+        typeof detail.detail === "string" ? detail.detail : "Registration failed",
+      );
+    }
+    const data = (await res.json()) as { ok?: boolean; next?: string };
+    return data.next || "/";
+  },
+  getSessions: (
+    limit = 20,
+    offset = 0,
+    profile = getManagementProfile(),
+    order: "created" | "recent" = "created",
+  ) =>
+    fetchJSON<PaginatedSessions>(
+      appendProfileParam(
+        `/api/sessions?limit=${limit}&offset=${offset}&order=${order}`,
+        profile,
+      ),
+    ),
+  getSessionMessages: (id: string, profile = getManagementProfile()) =>
+    fetchJSON<SessionMessagesResponse>(
+      appendProfileParam(`/api/sessions/${encodeURIComponent(id)}/messages`, profile),
+    ),
+  getSessionDetail: (id: string, profile = getManagementProfile()) =>
+    fetchJSON<SessionInfo>(
+      appendProfileParam(`/api/sessions/${encodeURIComponent(id)}`, profile),
+    ),
   getSessionLatestDescendant: (id: string) =>
     fetchJSON<SessionLatestDescendantResponse>(
       `/api/sessions/${encodeURIComponent(id)}/latest-descendant`,
@@ -911,13 +1006,40 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name }),
     }),
-  updateSkillsFromHub: () =>
-    fetchJSON<ActionResponse>("/api/skills/hub/update", { method: "POST" }),
-  searchSkillsHub: (q: string, source = "all", limit = 20) =>
-    fetchJSON<{ results: SkillHubResult[] }>(
-      `/api/skills/hub/search?q=${encodeURIComponent(q)}&source=${encodeURIComponent(source)}&limit=${limit}`,
+  updateSkillsFromHub: (profile?: string) =>
+    fetchJSON<ActionResponse>("/api/skills/hub/update", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile: profile || undefined }),
+    }),
+  searchSkillsHub: (q: string, source = "all", limit = 20, profile?: string) =>
+    fetchJSON<SkillHubSearchResponse>(
+      `/api/skills/hub/search?q=${encodeURIComponent(q)}&source=${encodeURIComponent(source)}&limit=${limit}${profile ? `&profile=${encodeURIComponent(profile)}` : ""}`,
+    ),
+  getSkillHubSources: (profile?: string) =>
+    fetchJSON<SkillHubSourcesResponse>(
+      `/api/skills/hub/sources${profileQuery(profile)}`,
+    ),
+  previewSkillFromHub: (identifier: string) =>
+    fetchJSON<SkillHubPreview>(
+      `/api/skills/hub/preview?identifier=${encodeURIComponent(identifier)}`,
+    ),
+  scanSkillFromHub: (identifier: string) =>
+    fetchJSON<SkillHubScan>(
+      `/api/skills/hub/scan?identifier=${encodeURIComponent(identifier)}`,
     ),
 };
+
+/** Provider entry from ``GET /api/auth/providers`` (login bootstrap). */
+export interface AuthProviderInfo {
+  name: string;
+  display_name: string;
+  supports_password: boolean;
+}
+
+export interface AuthProvidersResponse {
+  providers: AuthProviderInfo[];
+}
 
 /** Identity payload returned by ``GET /api/auth/me`` (Phase 7).
  *
@@ -971,6 +1093,32 @@ export interface SkillHubResult {
   trust_level: string;
   repo: string | null;
   tags: string[];
+}
+
+export interface SkillHubSearchResponse {
+  results: SkillHubResult[];
+}
+
+export interface SkillHubSourceInfo {
+  name: string;
+  description?: string;
+}
+
+export interface SkillHubSourcesResponse {
+  sources: SkillHubSourceInfo[];
+}
+
+export interface SkillHubPreview {
+  identifier: string;
+  name?: string;
+  description?: string;
+  content?: string;
+}
+
+export interface SkillHubScan {
+  identifier: string;
+  verdict: string;
+  ok?: boolean;
 }
 
 // ── Admin types ───────────────────────────────────────────────────────
@@ -1282,6 +1430,7 @@ export interface StatusResponse {
 export interface SessionInfo {
   id: string;
   source: string | null;
+  user_id?: string | null;
   model: string | null;
   title: string | null;
   started_at: number;

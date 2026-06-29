@@ -103,10 +103,10 @@ class InsightsEngine:
         Initialize with a SessionDB instance.
 
         Args:
-            db: A SessionDB instance (from hermes_state.py)
+            db: A SessionDB instance (from hermes_state.py or hermes_state_v2)
         """
         self.db = db
-        self._conn = db._conn
+        self._conn = getattr(db, "_conn", None)
 
     def generate(self, days: int = 30, source: str = None) -> Dict[str, Any]:
         """
@@ -198,6 +198,8 @@ class InsightsEngine:
 
     def _get_sessions(self, cutoff: float, source: str = None) -> List[Dict]:
         """Fetch sessions within the time window."""
+        if self._conn is None and hasattr(self.db, "insights_sessions"):
+            return self.db.insights_sessions(cutoff, source)
         if source:
             cursor = self._conn.execute(self._GET_SESSIONS_WITH_SOURCE, (cutoff, source))
         else:
@@ -215,7 +217,10 @@ class InsightsEngine:
         tool_counts = Counter()
 
         # Source 1: explicit tool_name on tool response messages
-        if source:
+        if self._conn is None and hasattr(self.db, "insights_tool_name_counts"):
+            for row in self.db.insights_tool_name_counts(cutoff, source):
+                tool_counts[row["tool_name"]] += row["count"]
+        elif source:
             cursor = self._conn.execute(
                 """SELECT m.tool_name, COUNT(*) as count
                    FROM messages m
@@ -226,6 +231,8 @@ class InsightsEngine:
                    ORDER BY count DESC""",
                 (cutoff, source),
             )
+            for row in cursor.fetchall():
+                tool_counts[row["tool_name"]] += row["count"]
         else:
             cursor = self._conn.execute(
                 """SELECT m.tool_name, COUNT(*) as count
@@ -237,12 +244,14 @@ class InsightsEngine:
                    ORDER BY count DESC""",
                 (cutoff,),
             )
-        for row in cursor.fetchall():
-            tool_counts[row["tool_name"]] += row["count"]
+            for row in cursor.fetchall():
+                tool_counts[row["tool_name"]] += row["count"]
 
         # Source 2: extract from tool_calls JSON on assistant messages
         # (covers CLI sessions where tool_name is NULL on tool responses)
-        if source:
+        if self._conn is None and hasattr(self.db, "insights_assistant_tool_calls"):
+            assistant_rows = self.db.insights_assistant_tool_calls(cutoff, source)
+        elif source:
             cursor2 = self._conn.execute(
                 """SELECT m.tool_calls
                    FROM messages m
@@ -251,6 +260,7 @@ class InsightsEngine:
                      AND m.role = 'assistant' AND m.tool_calls IS NOT NULL""",
                 (cutoff, source),
             )
+            assistant_rows = cursor2.fetchall()
         else:
             cursor2 = self._conn.execute(
                 """SELECT m.tool_calls
@@ -260,9 +270,10 @@ class InsightsEngine:
                      AND m.role = 'assistant' AND m.tool_calls IS NOT NULL""",
                 (cutoff,),
             )
+            assistant_rows = cursor2.fetchall()
 
         tool_calls_counts = Counter()
-        for row in cursor2.fetchall():
+        for row in assistant_rows:
             try:
                 calls = row["tool_calls"]
                 if isinstance(calls, str):
@@ -300,7 +311,9 @@ class InsightsEngine:
         """Extract per-skill usage from assistant tool calls."""
         skill_counts: Dict[str, Dict[str, Any]] = {}
 
-        if source:
+        if self._conn is None and hasattr(self.db, "insights_assistant_tool_calls"):
+            skill_rows = self.db.insights_assistant_tool_calls(cutoff, source)
+        elif source:
             cursor = self._conn.execute(
                 """SELECT m.tool_calls, m.timestamp
                    FROM messages m
@@ -309,6 +322,7 @@ class InsightsEngine:
                      AND m.role = 'assistant' AND m.tool_calls IS NOT NULL""",
                 (cutoff, source),
             )
+            skill_rows = cursor.fetchall()
         else:
             cursor = self._conn.execute(
                 """SELECT m.tool_calls, m.timestamp
@@ -318,8 +332,9 @@ class InsightsEngine:
                      AND m.role = 'assistant' AND m.tool_calls IS NOT NULL""",
                 (cutoff,),
             )
+            skill_rows = cursor.fetchall()
 
-        for row in cursor.fetchall():
+        for row in skill_rows:
             try:
                 calls = row["tool_calls"]
                 if isinstance(calls, str):
@@ -374,6 +389,8 @@ class InsightsEngine:
 
     def _get_message_stats(self, cutoff: float, source: str = None) -> Dict:
         """Get aggregate message statistics."""
+        if self._conn is None and hasattr(self.db, "insights_message_stats"):
+            return self.db.insights_message_stats(cutoff, source)
         if source:
             cursor = self._conn.execute(
                 """SELECT

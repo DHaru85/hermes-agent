@@ -1481,6 +1481,17 @@ DEFAULT_CONFIG = {
         "oauth": {
             "client_id": "",  # agent:{instance_id} — Portal provisions this
             "portal_url": "",  # blank → use plugin default (production Portal)
+            # Self-hosted OIDC — read by ``dashboard_auth/self_hosted`` plugin.
+            # Registers when ``issuer`` + ``client_id`` are set. Env vars
+            # ``HERMES_DASHBOARD_OIDC_*`` win when non-empty.
+            "self_hosted": {
+                "issuer": "",
+                "client_id": "",
+                "scopes": "",  # blank → openid profile email
+                # TLS for discovery/token/JWKS fetches. ``true`` (default),
+                # ``false`` (insecure — lab only), or path to a PEM CA bundle.
+                "ssl_verify": True,
+            },
         },
         # Username/password gate configuration — read by the bundled
         # ``dashboard_auth/basic`` plugin (a self-hosted "just put a
@@ -1508,6 +1519,16 @@ DEFAULT_CONFIG = {
             "password_hash": "",  # scrypt$... (preferred — no plaintext at rest)
             "password": "",  # plaintext fallback (hashed in-memory at load)
             "secret": "",  # token-signing key; blank → random per-process
+            "session_ttl_seconds": 0,  # 0 → plugin default (12h)
+        },
+        # PG/SQLite multi-user dashboard auth — ``dashboard_auth/local_accounts``
+        # plugin. When ``exclusive`` is true (default when storage.backend is
+        # postgresql), OAuth and basic_auth providers are suppressed so the
+        # login page exposes only PG-backed accounts.
+        "local_accounts": {
+            "enabled": True,
+            "exclusive": None,  # null → auto (exclusive when PG backend active)
+            "secret": "",  # HMAC signing key; blank → random per-process
             "session_ttl_seconds": 0,  # 0 → plugin default (12h)
         },
         # Public URL override (env: ``HERMES_DASHBOARD_PUBLIC_URL``).

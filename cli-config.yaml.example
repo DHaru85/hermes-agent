@@ -514,6 +514,55 @@ session_reset:
   idle_minutes: 1440   # Inactivity timeout in minutes (default: 1440 = 24 hours)
   at_hour: 4           # Daily reset hour, 0-23 local time (default: 4 AM)
 
+# =============================================================================
+# Session Storage (state.db / PostgreSQL)
+# =============================================================================
+# Hermes persists session metadata, message history, and search indexes here.
+# Default is SQLite at ~/.hermes/state.db (one file per profile).
+#
+# To use a shared PostgreSQL backend instead, set storage.postgresql.dsn
+# (or HERMES_PG_DSN in .env — credentials belong in .env, not this file)
+# and install: pip install 'hermes-agent[postgres]'
+#
+# Backend selection:
+#   auto        - PostgreSQL when dsn is set, otherwise SQLite (default)
+#   sqlite      - always ~/.hermes/state.db
+#   postgresql  - always PostgreSQL (dsn required)
+#
+# Multi-profile: with tenant_per_profile: true, each Hermes profile maps to
+# its own PostgreSQL tenant_id (same isolation model as separate state.db files).
+#
+storage:
+  backend: auto
+  postgresql:
+    # Connection string — prefer HERMES_PG_DSN in ~/.hermes/.env for secrets.
+    # Example: postgresql://hermes:password@localhost:5432/hermes
+    dsn: null
+    # Fallback tenant when tenant_per_profile is false
+    tenant_id: default
+    # Mirror Hermes profile isolation (default profile → tenant "default", etc.)
+    tenant_per_profile: true
+    schema: hermes
+    min_pool_size: 1
+    max_pool_size: 10
+
+# Automatic cleanup of ended sessions in the session store (SQLite or PostgreSQL).
+# Off by default — session history is valuable for /resume and session_search.
+sessions:
+  auto_prune: false
+  retention_days: 90
+  vacuum_after_prune: true   # SQLite only; no-op on PostgreSQL
+  min_interval_hours: 24
+
+# Maximum number of simultaneously active chat sessions across CLI, TUI,
+# dashboard chat, and messaging gateway. Set to null, 0, or omit to allow
+# unlimited concurrent sessions. When the limit is reached, new sessions get a
+# clean error while existing active sessions keep their normal behavior. This
+# top-level key takes precedence over gateway.max_concurrent_sessions. The cap
+# is a best-effort single-host/profile runtime guard; Hermes fails open if the
+# local runtime lease registry cannot be read or locked.
+max_concurrent_sessions: null
+
 # When true, group/channel chats use one session per participant when the platform
 # provides a user ID. This is the secure default and prevents users in the same
 # room from sharing context, interrupts, and token costs. Set false only if you
@@ -689,6 +738,7 @@ platform_toolsets:
 #     # allowed_chats: ["-1001234567890"]
 #     extra:
 #       disable_link_previews: false  # Set true to suppress Telegram URL previews in bot messages
+#       rich_messages: false          # Bot API 10.1 rich messages (tables/task lists/details/math); default false for copyable legacy MarkdownV2, set true to opt in
 #
 # Discord-specific settings (config.yaml top-level, not under platforms:):
 #

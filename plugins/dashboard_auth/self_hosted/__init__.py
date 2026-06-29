@@ -50,11 +50,13 @@ same precedence convention as the ``nous`` plugin)::
           issuer: https://auth.example.com/application/o/hermes/   # required
           client_id: hermes-dashboard                              # required
           scopes: "openid profile email"                           # optional
+          ssl_verify: true                                          # optional; false or CA PEM path
 
     # Environment overrides (Docker/Fly secret injection)
     HERMES_DASHBOARD_OIDC_ISSUER
     HERMES_DASHBOARD_OIDC_CLIENT_ID
     HERMES_DASHBOARD_OIDC_SCOPES        # optional; defaults to "openid profile email"
+    HERMES_DASHBOARD_OIDC_SSL_VERIFY    # optional; true (default), false, or CA bundle path
 
 Skip reasons: when the plugin loads but can't register (missing issuer /
 client_id), it writes a human-readable reason to the module-level
@@ -69,10 +71,12 @@ import hashlib
 import logging
 import os
 import secrets
+import ssl
 import threading
 import time
 import urllib.parse
-from typing import Any, Dict, Optional
+from pathlib import Path
+from typing import Any, Dict, Optional, Union
 
 import httpx
 
@@ -133,6 +137,61 @@ def _b64url_no_pad(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
+SslVerifySetting = Union[bool, str]
+
+
+def _parse_ssl_verify_value(raw: Any) -> SslVerifySetting:
+    """Normalise ``ssl_verify`` from config.yaml or an env var.
+
+    Accepts booleans, common truthy/falsey strings, or a path to a PEM CA
+    bundle (same semantics as MCP ``ssl_verify``).
+    """
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return bool(raw)
+    text = str(raw).strip()
+    if not text:
+        return True
+    lowered = text.lower()
+    if lowered in ("false", "0", "no", "off"):
+        return False
+    if lowered in ("true", "1", "yes", "on"):
+        return True
+    return os.path.expanduser(text)
+
+
+def _resolve_ssl_verify(env_var: str, cfg_value: Any) -> SslVerifySetting:
+    """Env-wins-config precedence for TLS verification settings."""
+    env = os.environ.get(env_var, "").strip()
+    if env:
+        return _parse_ssl_verify_value(env)
+    if cfg_value is not None and cfg_value != "":
+        return _parse_ssl_verify_value(cfg_value)
+    return True
+
+
+def _validate_ssl_verify_setting(ssl_verify: SslVerifySetting) -> SslVerifySetting:
+    if ssl_verify is False or ssl_verify is True:
+        return ssl_verify
+    path = Path(str(ssl_verify))
+    if not path.is_file():
+        raise ValueError(f"ssl_verify CA bundle not found: {ssl_verify}")
+    return str(path)
+
+
+def _jwks_ssl_context(ssl_verify: SslVerifySetting) -> Optional[ssl.SSLContext]:
+    """Build an ``ssl.SSLContext`` for :class:`jwt.PyJWKClient`, if needed."""
+    if ssl_verify is True:
+        return None
+    if ssl_verify is False:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    return ssl.create_default_context(cafile=str(ssl_verify))
+
+
 def _require_https_or_loopback(url: str, *, field: str) -> str:
     """Reject an endpoint URL that isn't HTTPS (loopback http is allowed).
 
@@ -172,6 +231,7 @@ class SelfHostedOIDCProvider(DashboardAuthProvider):
         issuer: str,
         client_id: str,
         scopes: str = _DEFAULT_SCOPES,
+        ssl_verify: SslVerifySetting = True,
     ) -> None:
         if not issuer:
             raise ValueError("issuer is required")
@@ -186,6 +246,7 @@ class SelfHostedOIDCProvider(DashboardAuthProvider):
         _require_https_or_loopback(self._issuer, field="issuer")
         self._client_id = client_id
         self._scopes = scopes.strip() or _DEFAULT_SCOPES
+        self._ssl_verify = _validate_ssl_verify_setting(ssl_verify)
 
         # Discovery + JWKS are lazily resolved on first use so plugin
         # registration never makes a network call (the IDP may be down at
@@ -314,6 +375,7 @@ class SelfHostedOIDCProvider(DashboardAuthProvider):
                 },
                 headers={"Accept": "application/json"},
                 timeout=_TOKEN_ENDPOINT_TIMEOUT_SEC,
+                verify=self._ssl_verify,
             )
         except Exception as exc:  # noqa: BLE001 — best-effort
             logger.debug("self-hosted OIDC: revoke failed (ignored): %s", exc)
@@ -342,6 +404,7 @@ class SelfHostedOIDCProvider(DashboardAuthProvider):
                 data=data,
                 headers={"Accept": "application/json"},
                 timeout=_TOKEN_ENDPOINT_TIMEOUT_SEC,
+                verify=self._ssl_verify,
             )
         except httpx.RequestError as exc:
             raise ProviderError(
@@ -423,6 +486,7 @@ class SelfHostedOIDCProvider(DashboardAuthProvider):
                 url,
                 headers={"Accept": "application/json"},
                 timeout=_DISCOVERY_TIMEOUT_SEC,
+                verify=self._ssl_verify,
             )
         except httpx.RequestError as exc:
             raise ProviderError(f"OIDC discovery unreachable: {exc}") from exc
@@ -482,11 +546,14 @@ class SelfHostedOIDCProvider(DashboardAuthProvider):
             from jwt import PyJWKClient  # lazy import
 
             disco = self._get_discovery()
-            self._jwks_client = PyJWKClient(
-                disco["jwks_uri"],
-                cache_keys=True,
-                lifespan=_JWKS_CACHE_SECONDS,
-            )
+            jwks_kwargs: Dict[str, Any] = {
+                "cache_keys": True,
+                "lifespan": _JWKS_CACHE_SECONDS,
+            }
+            ssl_context = _jwks_ssl_context(self._ssl_verify)
+            if ssl_context is not None:
+                jwks_kwargs["ssl_context"] = ssl_context
+            self._jwks_client = PyJWKClient(disco["jwks_uri"], **jwks_kwargs)
         return self._jwks_client
 
     def _verify_id_token(self, id_token: str) -> Dict[str, Any]:
@@ -569,10 +636,18 @@ class SelfHostedOIDCProvider(DashboardAuthProvider):
             or email
             or ""
         )
-        # Org/tenant is non-standard; accept the common spellings. Groups, if
-        # present as a list, are joined so multi-tenant IDPs surface *something*
-        # rather than dropping the info — org_id is a free-form string.
-        org_id = claims.get("org_id") or claims.get("organization") or ""
+        # Org/tenant is non-standard. For ZITADEL, tenant_id is derived from
+        # project role claim org keys (``urn:zitadel:iam:org:project:*:roles``).
+        # Fall back to standard OIDC / legacy ZITADEL claims for other IDPs.
+        from hermes_cli.dashboard_auth.zitadel_claims import (
+            resolve_org_id_from_zitadel_claims,
+        )
+
+        org_id = resolve_org_id_from_zitadel_claims(claims)
+        if not org_id:
+            org_id = claims.get("org_id") or claims.get("organization") or ""
+        if not org_id:
+            org_id = str(claims.get("urn:zitadel:iam:user:resourceowner:id") or "")
         if not org_id:
             groups = claims.get("groups")
             if isinstance(groups, list) and groups:
@@ -594,20 +669,14 @@ class SelfHostedOIDCProvider(DashboardAuthProvider):
         """Fast-fail obviously-broken redirect_uris before bouncing to the IDP.
 
         The IDP's own allowlist is authoritative; this just catches the common
-        operator-error case with a clear message. Mirrors the nous provider.
+        operator-error case. Any ``http://`` host is permitted (not just
+        localhost) so LAN IPs and internal hostnames work when the IDP
+        registers a plain-HTTP callback — mirrors the ``nous`` provider.
         """
         parsed = urllib.parse.urlparse(redirect_uri)
         if parsed.scheme not in ("https", "http"):
             raise ProviderError(
                 f"redirect_uri must be http(s), got {redirect_uri!r}"
-            )
-        if parsed.scheme == "http" and parsed.hostname not in (
-            "localhost",
-            "127.0.0.1",
-        ):
-            raise ProviderError(
-                "redirect_uri may only use http:// for localhost/127.0.0.1, "
-                f"got {redirect_uri!r}"
             )
         if not parsed.path or not parsed.path.endswith("/auth/callback"):
             raise ProviderError(
@@ -688,6 +757,16 @@ def register(ctx) -> None:
     global LAST_SKIP_REASON
     LAST_SKIP_REASON = ""
 
+    from hermes_cli.dashboard_auth.policy import (
+        is_local_accounts_exclusive,
+        other_providers_suppressed_reason,
+    )
+
+    if is_local_accounts_exclusive():
+        LAST_SKIP_REASON = other_providers_suppressed_reason()
+        logger.info("dashboard-auth-self-hosted: skipped (%s)", LAST_SKIP_REASON)
+        return
+
     oauth_section = _load_config_oauth_section()
     oidc_cfg = _oidc_subsection(oauth_section)
 
@@ -700,6 +779,9 @@ def register(ctx) -> None:
     scopes = (
         _resolve_setting("HERMES_DASHBOARD_OIDC_SCOPES", oidc_cfg.get("scopes"))
         or _DEFAULT_SCOPES
+    )
+    ssl_verify = _resolve_ssl_verify(
+        "HERMES_DASHBOARD_OIDC_SSL_VERIFY", oidc_cfg.get("ssl_verify")
     )
 
     if not issuer or not client_id:
@@ -717,7 +799,10 @@ def register(ctx) -> None:
 
     try:
         provider = SelfHostedOIDCProvider(
-            issuer=issuer, client_id=client_id, scopes=scopes
+            issuer=issuer,
+            client_id=client_id,
+            scopes=scopes,
+            ssl_verify=ssl_verify,
         )
     except (ValueError, ProviderError) as exc:
         LAST_SKIP_REASON = (
@@ -727,10 +812,16 @@ def register(ctx) -> None:
         return
 
     ctx.register_dashboard_auth_provider(provider)
+    if ssl_verify is False:
+        logger.warning(
+            "dashboard-auth-self-hosted: TLS certificate verification is "
+            "DISABLED (ssl_verify=false). Use only on trusted lab networks."
+        )
     logger.info(
         "dashboard-auth-self-hosted: registered provider "
-        "(issuer=%s, client_id=%s, scopes=%r)",
+        "(issuer=%s, client_id=%s, scopes=%r, ssl_verify=%r)",
         issuer,
         client_id,
         scopes,
+        ssl_verify,
     )

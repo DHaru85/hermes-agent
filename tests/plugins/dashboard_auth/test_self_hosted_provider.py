@@ -211,6 +211,42 @@ class TestConstruction:
         )
         assert p._scopes == "openid profile email"
 
+    def test_default_ssl_verify_is_true(self):
+        p = oidc_plugin.SelfHostedOIDCProvider(issuer=_ISSUER, client_id=_CLIENT_ID)
+        assert p._ssl_verify is True
+
+    def test_ssl_verify_false(self):
+        p = oidc_plugin.SelfHostedOIDCProvider(
+            issuer=_ISSUER, client_id=_CLIENT_ID, ssl_verify=False
+        )
+        assert p._ssl_verify is False
+
+    def test_ssl_verify_ca_bundle_path(self, tmp_path):
+        ca_file = tmp_path / "ca.pem"
+        ca_file.write_text("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n")
+        p = oidc_plugin.SelfHostedOIDCProvider(
+            issuer=_ISSUER, client_id=_CLIENT_ID, ssl_verify=str(ca_file)
+        )
+        assert p._ssl_verify == str(ca_file)
+
+    def test_ssl_verify_missing_ca_raises(self):
+        with pytest.raises(ValueError, match="CA bundle not found"):
+            oidc_plugin.SelfHostedOIDCProvider(
+                issuer=_ISSUER,
+                client_id=_CLIENT_ID,
+                ssl_verify="/nonexistent/ca.pem",
+            )
+
+
+class TestSslVerifyParsing:
+    def test_parse_bool_and_strings(self):
+        assert oidc_plugin._parse_ssl_verify_value(True) is True
+        assert oidc_plugin._parse_ssl_verify_value(False) is False
+        assert oidc_plugin._parse_ssl_verify_value("false") is False
+        assert oidc_plugin._parse_ssl_verify_value("0") is False
+        assert oidc_plugin._parse_ssl_verify_value("true") is True
+        assert oidc_plugin._parse_ssl_verify_value("/etc/ssl/ca.pem") == "/etc/ssl/ca.pem"
+
 
 # ---------------------------------------------------------------------------
 # OIDC discovery
@@ -251,7 +287,19 @@ class TestDiscovery:
         assert disco1["revocation_endpoint"] == f"{_ISSUER}/revoke"
         # Cached — only one network call.
         assert mock_get.call_count == 1
+        assert mock_get.call_args.kwargs["verify"] is True
         assert disco2 is disco1
+
+    def test_discovery_honours_ssl_verify_false(self):
+        p = oidc_plugin.SelfHostedOIDCProvider(
+            issuer=_ISSUER, client_id=_CLIENT_ID, ssl_verify=False
+        )
+        mock_resp = self._mock_get(200, dict(_DISCOVERY_DOC))
+        with patch(
+            "plugins.dashboard_auth.self_hosted.httpx.get", return_value=mock_resp
+        ) as mock_get:
+            p._get_discovery()
+        assert mock_get.call_args.kwargs["verify"] is False
 
     def test_discovery_404_raises(self):
         p = self._provider()
@@ -411,6 +459,12 @@ class TestStartLogin:
     def test_allows_http_localhost_redirect(self, provider):
         provider.start_login(redirect_uri="http://localhost:8080/auth/callback")
         provider.start_login(redirect_uri="http://127.0.0.1:8080/auth/callback")
+
+    def test_allows_http_lan_redirect(self, provider):
+        # IDP allowlist is authoritative; Hermes must not block LAN HTTP callbacks.
+        provider.start_login(
+            redirect_uri="http://192.168.129.95:9119/auth/callback"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -755,6 +809,7 @@ class TestPluginRegister:
             "HERMES_DASHBOARD_OIDC_ISSUER",
             "HERMES_DASHBOARD_OIDC_CLIENT_ID",
             "HERMES_DASHBOARD_OIDC_SCOPES",
+            "HERMES_DASHBOARD_OIDC_SSL_VERIFY",
         ):
             monkeypatch.delenv(var, raising=False)
 
@@ -851,6 +906,48 @@ class TestPluginRegister:
         oidc_plugin.register(ctx)
         registered = ctx.register_dashboard_auth_provider.call_args.args[0]
         assert registered._scopes == "openid email"
+
+    def test_ssl_verify_false_from_config(self, patch_config):
+        patch_config(
+            {
+                "self_hosted": {
+                    "issuer": _ISSUER,
+                    "client_id": _CLIENT_ID,
+                    "ssl_verify": False,
+                }
+            }
+        )
+        ctx = MagicMock()
+        oidc_plugin.register(ctx)
+        registered = ctx.register_dashboard_auth_provider.call_args.args[0]
+        assert registered._ssl_verify is False
+
+    def test_ssl_verify_from_env(self, patch_config, monkeypatch):
+        patch_config(
+            {"self_hosted": {"issuer": _ISSUER, "client_id": _CLIENT_ID}}
+        )
+        monkeypatch.setenv("HERMES_DASHBOARD_OIDC_SSL_VERIFY", "false")
+        ctx = MagicMock()
+        oidc_plugin.register(ctx)
+        registered = ctx.register_dashboard_auth_provider.call_args.args[0]
+        assert registered._ssl_verify is False
+
+    def test_ssl_verify_ca_bundle_from_config(self, patch_config, tmp_path):
+        ca_file = tmp_path / "zitadel-ca.pem"
+        ca_file.write_text("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n")
+        patch_config(
+            {
+                "self_hosted": {
+                    "issuer": _ISSUER,
+                    "client_id": _CLIENT_ID,
+                    "ssl_verify": str(ca_file),
+                }
+            }
+        )
+        ctx = MagicMock()
+        oidc_plugin.register(ctx)
+        registered = ctx.register_dashboard_auth_provider.call_args.args[0]
+        assert registered._ssl_verify == str(ca_file)
 
     def test_config_load_failure_falls_through(self, monkeypatch):
         def _broken():

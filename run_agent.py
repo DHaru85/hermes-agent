@@ -489,7 +489,7 @@ class AIAgent:
         if self._session_db is not None:
             return self._session_db
         try:
-            from hermes_state import SessionDB
+            from session_store import SessionDB
 
             self._session_db = SessionDB()
             return self._session_db
@@ -502,6 +502,7 @@ class AIAgent:
         if self._session_db_created or not self._session_db:
             return
         source = self.platform or os.environ.get("HERMES_SESSION_SOURCE", "cli")
+        runtime_user_id = (os.environ.get("HERMES_USER_ID") or "").strip() or None
         try:
             self._session_db.create_session(
                 session_id=self.session_id,
@@ -509,7 +510,7 @@ class AIAgent:
                 model=self.model,
                 model_config=self._session_init_model_config,
                 system_prompt=self._cached_system_prompt,
-                user_id=None,
+                user_id=runtime_user_id,
                 parent_session_id=self._parent_session_id,
                 cwd=_launch_cwd_for_session(source),
             )

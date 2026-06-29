@@ -269,10 +269,20 @@ class TestCmdUpdateBranchFallback:
             (ws_flags, PROJECT_ROOT),
         ]
         if len(npm_calls) > 2:
-            # The web/ install runs from the workspace root when the root
-            # lockfile exists (npm workspaces hoist node_modules upward).
+            # _build_web_ui scopes npm ci to the web workspace so dashboard
+            # startup does not pull apps/desktop (Electron).
             assert npm_calls[2:] == [
-                (["/usr/bin/npm", "ci", "--silent"], PROJECT_ROOT),
+                (
+                    [
+                        "/usr/bin/npm",
+                        "ci",
+                        "--workspace",
+                        "web",
+                        "--include-workspace-root=false",
+                        "--silent",
+                    ],
+                    PROJECT_ROOT,
+                ),
             ]
 
         # The web UI build itself went through the streaming helper.

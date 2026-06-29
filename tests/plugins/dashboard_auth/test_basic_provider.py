@@ -108,8 +108,7 @@ class TestProvider:
         # A refresh token must not verify as an access token and vice
         # versa — the ``kind`` claim is enforced.
         assert p.verify_session(access_token=s.refresh_token) is None
-        with pytest.raises(RefreshExpiredError):
-            p.refresh_session(refresh_token=s.access_token)
+        assert p.refresh_session(refresh_token=s.access_token) is None
 
     def test_refresh_round_trips(self, basic):
         p = self._make(basic)
@@ -118,10 +117,20 @@ class TestProvider:
         assert r.user_id == "admin"
         assert p.verify_session(access_token=r.access_token) is not None
 
-    def test_refresh_with_garbage_raises(self, basic):
+    def test_refresh_with_garbage_returns_none(self, basic):
         p = self._make(basic)
-        with pytest.raises(RefreshExpiredError):
-            p.refresh_session(refresh_token="garbage")
+        assert p.refresh_session(refresh_token="garbage") is None
+
+    def test_cross_provider_refresh_falls_through(self, basic):
+        """Another provider's RT must not abort the refresh chain."""
+        import plugins.dashboard_auth.local_accounts as local_plugin
+
+        basic_p = self._make(basic)
+        local_p = local_plugin.LocalAccountsProvider(
+            secret=secrets.token_bytes(32),
+        )
+        local_s = local_p._mint_session("u-1", "alice", "a@example.com")
+        assert basic_p.refresh_session(refresh_token=local_s.refresh_token) is None
 
     def test_cross_secret_token_does_not_verify(self, basic):
         p1 = self._make(basic)

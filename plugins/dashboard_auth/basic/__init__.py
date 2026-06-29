@@ -274,11 +274,9 @@ class BasicAuthProvider(DashboardAuthProvider):
         if not refresh_token:
             raise RefreshExpiredError("no refresh token present in session")
         payload = _unsign(refresh_token, self._secret)
-        if (
-            payload is None
-            or payload.get("kind") != "refresh"
-            or payload.get("exp", 0) <= int(time.time())
-        ):
+        if payload is None or payload.get("kind") != "refresh":
+            return None  # type: ignore[return-value]
+        if payload.get("exp", 0) <= int(time.time()):
             raise RefreshExpiredError("refresh token expired or invalid")
         return self._mint_session(str(payload.get("sub", self._username)))
 
@@ -399,9 +397,22 @@ def register(ctx) -> None:
     no-op for them. When username + (password or password_hash) are
     configured, it registers a password provider that the login page
     renders as a credential form.
+
+    Skipped when ``dashboard.local_accounts.exclusive`` is active so
+    PostgreSQL-backed multi-user auth is the sole dashboard gate.
     """
     global LAST_SKIP_REASON
     LAST_SKIP_REASON = ""
+
+    from hermes_cli.dashboard_auth.policy import (
+        is_local_accounts_exclusive,
+        other_providers_suppressed_reason,
+    )
+
+    if is_local_accounts_exclusive():
+        LAST_SKIP_REASON = other_providers_suppressed_reason()
+        logger.info("dashboard-auth-basic: skipped (%s)", LAST_SKIP_REASON)
+        return
 
     section = _load_config_basic_auth_section()
     username = _resolve(

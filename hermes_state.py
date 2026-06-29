@@ -396,9 +396,10 @@ class SessionDB:
     # Attempt a PASSIVE WAL checkpoint every N successful writes.
     _CHECKPOINT_EVERY_N_WRITES = 50
 
-    def __init__(self, db_path: Path = None, read_only: bool = False):
+    def __init__(self, db_path: Path = None, read_only: bool = False, user_id: str = None):
         self.db_path = db_path or DEFAULT_DB_PATH
         self.read_only = read_only
+        self._user_id = user_id
 
         self._lock = threading.Lock()
         self._write_count = 0
@@ -1358,9 +1359,15 @@ class SessionDB:
     def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
         """Get a session by ID."""
         with self._lock:
-            cursor = self._conn.execute(
-                "SELECT * FROM sessions WHERE id = ?", (session_id,)
-            )
+            if self._user_id:
+                cursor = self._conn.execute(
+                    "SELECT * FROM sessions WHERE id = ? AND user_id = ?",
+                    (session_id, self._user_id),
+                )
+            else:
+                cursor = self._conn.execute(
+                    "SELECT * FROM sessions WHERE id = ?", (session_id,)
+                )
             row = cursor.fetchone()
         return dict(row) if row else None
 
@@ -1382,10 +1389,17 @@ class SessionDB:
             .replace("_", "\\_")
         )
         with self._lock:
-            cursor = self._conn.execute(
-                "SELECT id FROM sessions WHERE id LIKE ? ESCAPE '\\' ORDER BY started_at DESC LIMIT 2",
-                (f"{escaped}%",),
-            )
+            if self._user_id:
+                cursor = self._conn.execute(
+                    "SELECT id FROM sessions WHERE id LIKE ? ESCAPE '\\' "
+                    "AND user_id = ? ORDER BY started_at DESC LIMIT 2",
+                    (f"{escaped}%", self._user_id),
+                )
+            else:
+                cursor = self._conn.execute(
+                    "SELECT id FROM sessions WHERE id LIKE ? ESCAPE '\\' ORDER BY started_at DESC LIMIT 2",
+                    (f"{escaped}%",),
+                )
             matches = [row["id"] for row in cursor.fetchall()]
         if len(matches) == 1:
             return matches[0]
@@ -1683,6 +1697,10 @@ class SessionDB:
             where_clauses.append("s.archived = 1")
         elif not include_archived:
             where_clauses.append("s.archived = 0")
+
+        if self._user_id:
+            where_clauses.append("s.user_id = ?")
+            params.append(self._user_id)
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
@@ -3186,6 +3204,23 @@ class SessionDB:
     # Utility
     # =========================================================================
 
+    def claim_orphan_sessions(self, user_id: str) -> int:
+        """Assign unscoped session rows to ``user_id`` (first IdP login recovery)."""
+        user_id = str(user_id or "").strip()
+        if not user_id:
+            return 0
+        with self._write_lock:
+            cur = self._conn.execute(
+                """
+                UPDATE sessions
+                SET user_id = ?
+                WHERE (user_id IS NULL OR user_id = '')
+                """,
+                (user_id,),
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
     def session_count(
         self,
         source: str = None,
@@ -3227,6 +3262,10 @@ class SessionDB:
             where_clauses.append("s.archived = 1")
         elif not include_archived:
             where_clauses.append("s.archived = 0")
+
+        if self._user_id:
+            where_clauses.append("s.user_id = ?")
+            params.append(self._user_id)
 
         where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
@@ -3439,11 +3478,16 @@ class SessionDB:
         count.
         """
         with self._lock:
+            where = (
+                "message_count = 0 AND ended_at IS NOT NULL AND archived = 0"
+            )
+            params: tuple = ()
+            if self._user_id:
+                where += " AND user_id = ?"
+                params = (self._user_id,)
             cursor = self._conn.execute(
-                "SELECT COUNT(*) FROM sessions "
-                "WHERE message_count = 0 "
-                "AND ended_at IS NOT NULL "
-                "AND archived = 0"
+                f"SELECT COUNT(*) FROM sessions WHERE {where}",
+                params,
             )
             return cursor.fetchone()[0]
 
@@ -3479,12 +3523,22 @@ class SessionDB:
         removed_ids: list[str] = []
 
         def _do(conn):
-            cursor = conn.execute(
-                "SELECT id FROM sessions "
-                "WHERE message_count = 0 "
-                "AND ended_at IS NOT NULL "
-                "AND archived = 0"
-            )
+            if self._user_id:
+                cursor = conn.execute(
+                    "SELECT id FROM sessions "
+                    "WHERE message_count = 0 "
+                    "AND ended_at IS NOT NULL "
+                    "AND archived = 0 "
+                    "AND user_id = ?",
+                    (self._user_id,),
+                )
+            else:
+                cursor = conn.execute(
+                    "SELECT id FROM sessions "
+                    "WHERE message_count = 0 "
+                    "AND ended_at IS NOT NULL "
+                    "AND archived = 0"
+                )
             session_ids = {row["id"] for row in cursor.fetchall()}
 
             if not session_ids:
@@ -4282,3 +4336,126 @@ class SessionDB:
                 (error[:500], session_id),
             )
         self._execute_write(_do)
+
+    # ── Analytics (dashboard /api/analytics/*, InsightsEngine) ──
+
+    def analytics_usage_daily(self, cutoff: float) -> List[Dict[str, Any]]:
+        params: List[Any] = [cutoff]
+        user_clause = ""
+        if self._user_id:
+            user_clause = " AND user_id = ?"
+            params.append(self._user_id)
+        cur = self._conn.execute(
+            f"""
+            SELECT date(started_at, 'unixepoch') as day,
+                   SUM(input_tokens) as input_tokens,
+                   SUM(output_tokens) as output_tokens,
+                   SUM(cache_read_tokens) as cache_read_tokens,
+                   SUM(reasoning_tokens) as reasoning_tokens,
+                   COALESCE(SUM(estimated_cost_usd), 0) as estimated_cost,
+                   COALESCE(SUM(actual_cost_usd), 0) as actual_cost,
+                   COUNT(*) as sessions,
+                   SUM(COALESCE(api_call_count, 0)) as api_calls
+            FROM sessions WHERE started_at > ?{user_clause}
+            GROUP BY day ORDER BY day
+            """,
+            tuple(params),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    def analytics_usage_by_model(self, cutoff: float) -> List[Dict[str, Any]]:
+        params: List[Any] = [cutoff]
+        user_clause = ""
+        if self._user_id:
+            user_clause = " AND user_id = ?"
+            params.append(self._user_id)
+        cur = self._conn.execute(
+            f"""
+            SELECT model,
+                   SUM(input_tokens) as input_tokens,
+                   SUM(output_tokens) as output_tokens,
+                   COALESCE(SUM(estimated_cost_usd), 0) as estimated_cost,
+                   COUNT(*) as sessions,
+                   SUM(COALESCE(api_call_count, 0)) as api_calls
+            FROM sessions WHERE started_at > ? AND model IS NOT NULL{user_clause}
+            GROUP BY model ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC
+            """,
+            tuple(params),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    def analytics_usage_totals(self, cutoff: float) -> Dict[str, Any]:
+        params: List[Any] = [cutoff]
+        user_clause = ""
+        if self._user_id:
+            user_clause = " AND user_id = ?"
+            params.append(self._user_id)
+        cur = self._conn.execute(
+            f"""
+            SELECT SUM(input_tokens) as total_input,
+                   SUM(output_tokens) as total_output,
+                   SUM(cache_read_tokens) as total_cache_read,
+                   SUM(reasoning_tokens) as total_reasoning,
+                   COALESCE(SUM(estimated_cost_usd), 0) as total_estimated_cost,
+                   COALESCE(SUM(actual_cost_usd), 0) as total_actual_cost,
+                   COUNT(*) as total_sessions,
+                   SUM(COALESCE(api_call_count, 0)) as total_api_calls
+            FROM sessions WHERE started_at > ?{user_clause}
+            """,
+            tuple(params),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else {}
+
+    def analytics_models_rows(self, cutoff: float) -> List[Dict[str, Any]]:
+        params: List[Any] = [cutoff]
+        user_clause = ""
+        if self._user_id:
+            user_clause = " AND user_id = ?"
+            params.append(self._user_id)
+        cur = self._conn.execute(
+            f"""
+            SELECT model,
+                   billing_provider,
+                   SUM(input_tokens) as input_tokens,
+                   SUM(output_tokens) as output_tokens,
+                   SUM(cache_read_tokens) as cache_read_tokens,
+                   SUM(reasoning_tokens) as reasoning_tokens,
+                   COALESCE(SUM(estimated_cost_usd), 0) as estimated_cost,
+                   COALESCE(SUM(actual_cost_usd), 0) as actual_cost,
+                   COUNT(*) as sessions,
+                   SUM(COALESCE(api_call_count, 0)) as api_calls,
+                   SUM(tool_call_count) as tool_calls,
+                   MAX(started_at) as last_used_at,
+                   AVG(input_tokens + output_tokens) as avg_tokens_per_session
+            FROM sessions WHERE started_at > ? AND model IS NOT NULL AND model != ''{user_clause}
+            GROUP BY model, billing_provider
+            ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC
+            """,
+            tuple(params),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    def analytics_models_totals(self, cutoff: float) -> Dict[str, Any]:
+        params: List[Any] = [cutoff]
+        user_clause = ""
+        if self._user_id:
+            user_clause = " AND user_id = ?"
+            params.append(self._user_id)
+        cur = self._conn.execute(
+            f"""
+            SELECT COUNT(DISTINCT model) as distinct_models,
+                   SUM(input_tokens) as total_input,
+                   SUM(output_tokens) as total_output,
+                   SUM(cache_read_tokens) as total_cache_read,
+                   SUM(reasoning_tokens) as total_reasoning,
+                   COALESCE(SUM(estimated_cost_usd), 0) as total_estimated_cost,
+                   COALESCE(SUM(actual_cost_usd), 0) as total_actual_cost,
+                   COUNT(*) as total_sessions,
+                   SUM(COALESCE(api_call_count, 0)) as total_api_calls
+            FROM sessions WHERE started_at > ? AND model IS NOT NULL AND model != ''{user_clause}
+            """,
+            tuple(params),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else {}

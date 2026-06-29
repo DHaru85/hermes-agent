@@ -188,9 +188,10 @@ class TestBuildWebUISkipsWhenFresh:
         ]
         assert kwargs["cwd"] == tmp_path
 
-    def test_desktop_web_install_uses_existing_workspace_root(
+    def test_monorepo_web_install_is_workspace_scoped_not_full_ci(
         self, tmp_path, monkeypatch
     ):
+        """Root npm ci would also install apps/desktop (Electron); scope to web."""
         web_dir, _ = _make_web_dir(tmp_path)
         (tmp_path / "package-lock.json").write_text("{}", encoding="utf-8")
         monkeypatch.delenv("TERMUX_VERSION", raising=False)
@@ -205,7 +206,14 @@ class TestBuildWebUISkipsWhenFresh:
 
         assert result is True
         args, kwargs = mock_run.call_args
-        assert args[0] == ["/usr/bin/npm", "ci", "--silent"]
+        assert args[0] == [
+            "/usr/bin/npm",
+            "ci",
+            "--workspace",
+            "web",
+            "--include-workspace-root=false",
+            "--silent",
+        ]
         assert kwargs["cwd"] == tmp_path
 
 

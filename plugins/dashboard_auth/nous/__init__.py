@@ -623,6 +623,16 @@ def register(ctx) -> None:
     global LAST_SKIP_REASON
     LAST_SKIP_REASON = ""
 
+    from hermes_cli.dashboard_auth.policy import (
+        is_local_accounts_exclusive,
+        other_providers_suppressed_reason,
+    )
+
+    if is_local_accounts_exclusive():
+        LAST_SKIP_REASON = other_providers_suppressed_reason()
+        logger.info("dashboard-auth-nous: skipped (%s)", LAST_SKIP_REASON)
+        return
+
     client_id = _resolve_client_id()
     portal_url = _resolve_portal_url()
 

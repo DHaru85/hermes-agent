@@ -1,0 +1,5 @@
+name: local_accounts
+version: 1.0.0
+description: "Dashboard auth via hermes_state_v2 user accounts (login + registration)."
+author: NousResearch
+kind: backend

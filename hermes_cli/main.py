@@ -7089,7 +7089,13 @@ def _build_web_ui(web_dir: Path, *, fatal: bool = False) -> bool:
 
     npm_cwd = _workspace_root(web_dir)
     npm_workspace_args: tuple[str, ...] = ()
-    if _is_termux_startup_environment():
+    # In the monorepo layout the lockfile lives at the workspace root.
+    # A root-level `npm ci` installs every workspace — including apps/desktop,
+    # whose devDependencies pull Electron (~200MB download + postinstall) and
+    # make `hermes dashboard` look like a desktop/Electron build. Scope the
+    # install to the web workspace only (same idea as Termux and
+    # ``_update_node_dependencies`` skipping desktop).
+    if npm_cwd != web_dir:
         npm_cwd, npm_workspace_args = _termux_workspace_install_context(web_dir)
     r1 = _run_npm_install_deterministic(
         npm,

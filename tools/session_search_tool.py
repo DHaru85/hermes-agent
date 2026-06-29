@@ -108,11 +108,11 @@ def _shape_message(m: Dict[str, Any], anchor_id: Optional[int] = None) -> Dict[s
 
 
 def _resolve_profile_db(profile: str):
-    """Open another profile's ``state.db`` read-only, or None for the current one.
+    """Open another profile's session store read-only, or None for the current one.
 
     The desktop's ``@session:<profile>/<id>`` links always carry the source
     profile, so a linked session from profile B can be read while the agent
-    runs in profile A. ``read_only=True`` (mode=ro) takes no write lock — safe
+    runs in profile A. ``read_only=True`` takes no write lock on SQLite — safe
     to point at a live profile's DB, including our own. Returns None when no
     profile is given (use the caller's default db).
     """
@@ -120,18 +120,24 @@ def _resolve_profile_db(profile: str):
         return None
 
     from hermes_cli import profiles as profiles_mod
-    from hermes_state import SessionDB
+    from session_store import open_session_db, resolve_session_backend
 
     canon = profiles_mod.normalize_profile_name(profile)
     profiles_mod.validate_profile_name(canon)
     if not profiles_mod.profile_exists(canon):
         raise ValueError(f"profile '{canon}' does not exist")
 
-    return SessionDB(db_path=profiles_mod.get_profile_dir(canon) / "state.db", read_only=True)
+    if resolve_session_backend() == "postgresql":
+        return open_session_db(read_only=True, profile=canon)
+
+    return open_session_db(
+        db_path=profiles_mod.get_profile_dir(canon) / "state.db",
+        read_only=True,
+    )
 
 
 def _locate_session_db(session_id: str):
-    """Scan every profile's ``state.db`` (read-only) for a session id.
+    """Scan every profile's session store (read-only) for a session id.
 
     Returns ``(db, profile_name)`` for the first profile that owns the id, or
     ``(None, None)``. Session ids are globally unique (timestamp + random hex),
@@ -139,11 +145,9 @@ def _locate_session_db(session_id: str):
     reads where the model dropped the owning profile from the link and passed a
     bare id — we find it wherever it actually lives instead of failing.
     """
-    from pathlib import Path
-
     try:
         from hermes_cli import profiles as profiles_mod
-        from hermes_state import SessionDB
+        from session_store import open_session_db, resolve_session_backend
     except Exception:
         return None, None
 
@@ -153,17 +157,30 @@ def _locate_session_db(session_id: str):
     except Exception:
         logging.debug("list_profiles failed during session locate", exc_info=True)
 
+    backend = resolve_session_backend()
     seen: set = set()
     for name, home in targets:
-        db_path = Path(home) / "state.db"
-        key = str(db_path)
-        if key in seen or not db_path.exists():
-            continue
-        seen.add(key)
-        try:
-            pdb = SessionDB(db_path=db_path, read_only=True)
-        except Exception:
-            continue
+        if backend == "postgresql":
+            key = f"pg:{name}"
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                pdb = open_session_db(read_only=True, profile=name)
+            except Exception:
+                continue
+        else:
+            from pathlib import Path
+
+            db_path = Path(home) / "state.db"
+            key = str(db_path)
+            if key in seen or not db_path.exists():
+                continue
+            seen.add(key)
+            try:
+                pdb = open_session_db(db_path=db_path, read_only=True)
+            except Exception:
+                continue
         try:
             if pdb.get_session(session_id):
                 return pdb, name
@@ -519,11 +536,11 @@ def session_search(
     """
     if db is None:
         try:
-            from hermes_state import SessionDB
+            from session_store import SessionDB
             db = SessionDB()
         except Exception:
             logging.debug("SessionDB unavailable for session_search", exc_info=True)
-            from hermes_state import format_session_db_unavailable
+            from session_store import format_session_db_unavailable
             return tool_error(format_session_db_unavailable(), success=False)
 
     # Normalise a raw `@session:<profile>/<id>` link value passed as session_id.
@@ -618,7 +635,7 @@ def session_search(
 def check_session_search_requirements() -> bool:
     """Requires the SQLite state database."""
     try:
-        from hermes_state import DEFAULT_DB_PATH
+        from session_store import DEFAULT_DB_PATH
         return DEFAULT_DB_PATH.parent.exists()
     except ImportError:
         return False

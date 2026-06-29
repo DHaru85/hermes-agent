@@ -444,5 +444,27 @@ class TestLoginPageRender:
             assert "/auth/login?provider=stub" in html
             assert 'data-provider="testpw"' in html
             assert "<script>" in html
+            assert 'class="provider-tabs"' in html
+            assert 'class="tab-trigger active"' in html
+        finally:
+            clear_providers()
+
+    def test_multiple_password_providers_use_tabs_not_stacked_forms(self):
+        clear_providers()
+        basic = PasswordProvider()
+        basic.name = "basic"
+        basic.display_name = "Username & Password"
+        local = PasswordProvider()
+        local.name = "local_accounts"
+        local.display_name = "Local account"
+        register_provider(basic)
+        register_provider(local)
+        try:
+            html = render_login_html()
+            assert html.count('class="provider-form"') == 2
+            assert 'class="provider-tabs"' in html
+            assert 'data-tab="basic"' in html
+            assert 'data-tab="local_accounts"' in html
+            assert html.count('class="form-title"') == 0
         finally:
             clear_providers()

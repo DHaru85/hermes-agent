@@ -731,7 +731,7 @@ def _probe_gateway_health() -> tuple[bool, dict | None]:
 
 
 @app.get("/api/status")
-async def get_status():
+async def get_status(request: Request):
     current_ver, latest_ver = check_config_version()
 
     # --- Gateway liveness detection ---
@@ -802,8 +802,7 @@ async def get_status():
 
     active_sessions = 0
     try:
-        from hermes_state import SessionDB
-        db = SessionDB()
+        db = _open_session_db(request)
         try:
             sessions = db.list_sessions_rich(limit=50)
             now = time.time()
@@ -1568,6 +1567,7 @@ async def get_action_status(name: str, lines: int = 200):
 
 @app.get("/api/sessions")
 async def get_sessions(
+    request: Request,
     limit: int = 20,
     offset: int = 0,
     min_messages: int = 0,
@@ -1597,8 +1597,7 @@ async def get_sessions(
             detail="order must be one of: created, recent",
         )
     try:
-        from hermes_state import SessionDB
-        db = SessionDB()
+        db = _open_session_db(request)
         try:
             min_message_count = max(0, min_messages)
             archived_only = archived == "only"
@@ -1635,6 +1634,7 @@ async def get_sessions(
 
 @app.get("/api/profiles/sessions")
 async def get_profiles_sessions(
+    request: Request,
     limit: int = 20,
     offset: int = 0,
     min_messages: int = 0,
@@ -1656,7 +1656,7 @@ async def get_profiles_sessions(
     if order not in ("created", "recent"):
         raise HTTPException(status_code=400, detail="order must be one of: created, recent")
 
-    from hermes_state import SessionDB
+    from session_store import SessionDB, resolve_session_backend
     from hermes_cli import profiles as profiles_mod
 
     targets: List[Tuple[str, Path]] = []
@@ -1685,15 +1685,21 @@ async def get_profiles_sessions(
     profile_totals: Dict[str, int] = {}
     errors: List[Dict[str, str]] = []
     now = time.time()
+    pg_backend = resolve_session_backend() == "postgresql"
     for name, home in targets:
         db_path = Path(home) / "state.db"
-        if not db_path.exists():
+        if not pg_backend and not db_path.exists():
             continue
         try:
             # Read-only: this loop runs on every sidebar refresh, so it must
             # never DDL/write-lock another profile's live DB (see SessionDB
             # read_only docstring).
-            db = SessionDB(db_path=db_path, read_only=True)
+            db = _open_session_db(
+                request,
+                db_path=db_path,
+                read_only=True,
+                profile_name=name,
+            )
         except Exception as exc:
             errors.append({"profile": name, "error": str(exc)})
             continue
@@ -1742,7 +1748,7 @@ async def get_profiles_sessions(
 
 
 @app.get("/api/sessions/search")
-async def search_sessions(q: str = "", limit: int = 20):
+async def search_sessions(request: Request, q: str = "", limit: int = 20):
     """Search sessions by ID plus full-text message content using FTS5.
 
     Direct session-id matches are surfaced first, then FTS message-content
@@ -1756,8 +1762,7 @@ async def search_sessions(q: str = "", limit: int = 20):
     if not q or not q.strip():
         return {"results": []}
     try:
-        from hermes_state import SessionDB
-        db = SessionDB()
+        db = _open_session_db(request)
         try:
             safe_limit = max(1, min(int(limit or 20), 100))
 
@@ -4979,14 +4984,81 @@ async def cancel_oauth_session(session_id: str, request: Request):
 # ---------------------------------------------------------------------------
 
 
+def _scoped_user_id(request: Optional[Request] = None) -> Optional[str]:
+    """Return the authenticated dashboard user id when the OAuth gate is on."""
+    if request is None or not getattr(app.state, "auth_required", False):
+        return None
+    session = getattr(request.state, "session", None)
+    if session is None:
+        return None
+    uid = str(getattr(session, "user_id", "") or "").strip()
+    return uid or None
 
-def _session_latest_descendant(session_id: str):
+
+def _scoped_tenant_id(request: Optional[Request] = None) -> Optional[str]:
+    """Return tenant scope from the authenticated session's org_id, if any."""
+    if request is None or not getattr(app.state, "auth_required", False):
+        return None
+    session = getattr(request.state, "session", None)
+    if session is None:
+        return None
+    tenant_id = str(getattr(session, "org_id", "") or "").strip()
+    return tenant_id or None
+
+
+def _open_session_db(
+    request: Optional[Request] = None,
+    *,
+    profile: Optional[str] = None,
+    read_only: bool = False,
+    db_path: Optional[Path] = None,
+    profile_name: Optional[str] = None,
+):
+    """Open SessionDB, scoped to the authenticated dashboard user when gated."""
+    from session_store import SessionDB
+
+    kwargs: Dict[str, Any] = {}
+    user_id = _scoped_user_id(request)
+    if user_id:
+        kwargs["user_id"] = user_id
+    tenant_id = _scoped_tenant_id(request)
+    if tenant_id:
+        kwargs["tenant_id"] = tenant_id
+    if read_only:
+        kwargs["read_only"] = True
+
+    if profile:
+        name, home = _cron_profile_home(profile)
+        return SessionDB(db_path=Path(home) / "state.db", profile=name, **kwargs)
+    if db_path is not None:
+        if profile_name:
+            kwargs["profile"] = profile_name
+        return SessionDB(db_path=db_path, **kwargs)
+    return SessionDB(**kwargs)
+
+
+
+def _session_latest_descendant(
+    session_id: str,
+    *,
+    user_id: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    request: Optional[Request] = None,
+):
     """Resolve a session id to the newest child leaf session.
 
     /model may create child sessions. Dashboard refresh should continue the
     newest child instead of reopening the old parent.
     """
-    from hermes_state import SessionDB
+    from session_store import SessionDB
+
+    scoped_user = user_id or _scoped_user_id(request)
+    db_kwargs: Dict[str, Any] = {}
+    if scoped_user:
+        db_kwargs["user_id"] = scoped_user
+    scoped_tenant = tenant_id or _scoped_tenant_id(request)
+    if scoped_tenant:
+        db_kwargs["tenant_id"] = scoped_tenant
 
     def row_get(row, key, index):
         if isinstance(row, dict):
@@ -4999,7 +5071,7 @@ def _session_latest_descendant(session_id: str):
             except Exception:
                 return None
 
-    db = SessionDB()
+    db = SessionDB(**db_kwargs)
     try:
         sid = db.resolve_session_id(session_id)
         if not sid or not db.get_session(sid):
@@ -5072,7 +5144,7 @@ class BulkDeleteSessions(BaseModel):
 
 
 @app.post("/api/sessions/bulk-delete")
-async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
+async def bulk_delete_sessions_endpoint(request: Request, body: BulkDeleteSessions):
     """Delete every session in ``body.ids`` in a single DB transaction.
 
     Backs the dashboard's bulk-select-and-delete flow on the sessions
@@ -5113,8 +5185,7 @@ async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
             status_code=400,
             detail="ids must contain at most 500 entries",
         )
-    from hermes_state import SessionDB
-    db = SessionDB()
+    db = _open_session_db(request)
     try:
         deleted = db.delete_sessions(body.ids)
         return {"ok": True, "deleted": deleted}
@@ -5123,15 +5194,14 @@ async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
 
 
 @app.get("/api/sessions/empty/count")
-async def count_empty_sessions_endpoint():
+async def count_empty_sessions_endpoint(request: Request):
     """Return the number of empty, ended, non-archived sessions.
 
     Drives the dashboard's "Delete empty (N)" button — when N is 0 the
     UI hides the affordance so users aren't presented with a button
     that does nothing. Cheap, single-COUNT query.
     """
-    from hermes_state import SessionDB
-    db = SessionDB()
+    db = _open_session_db(request)
     try:
         return {"count": db.count_empty_sessions()}
     finally:
@@ -5139,7 +5209,7 @@ async def count_empty_sessions_endpoint():
 
 
 @app.delete("/api/sessions/empty")
-async def delete_empty_sessions_endpoint():
+async def delete_empty_sessions_endpoint(request: Request):
     """Delete every empty (``message_count == 0``), ended,
     non-archived session in a single transaction.
 
@@ -5158,8 +5228,7 @@ async def delete_empty_sessions_endpoint():
     prune-on-startup pass. Matching that pre-existing trade-off keeps
     the two delete endpoints' DB-vs-disk behaviour consistent.
     """
-    from hermes_state import SessionDB
-    db = SessionDB()
+    db = _open_session_db(request)
     try:
         deleted = db.delete_empty_sessions()
         return {"ok": True, "deleted": deleted}
@@ -5168,15 +5237,13 @@ async def delete_empty_sessions_endpoint():
 
 
 @app.get("/api/sessions/stats")
-async def get_session_stats():
+async def get_session_stats(request: Request):
     """Session-store statistics for the Sessions page (mirrors `hermes sessions stats`).
 
     Registered before ``/api/sessions/{session_id}`` so the literal ``stats``
     path isn't captured as a session id by the parameterized route.
     """
-    from hermes_state import SessionDB
-
-    db = SessionDB()
+    db = _open_session_db(request)
     try:
         total = db.session_count(include_archived=True)
         active_store = db.session_count(include_archived=False)
@@ -5200,7 +5267,10 @@ async def get_session_stats():
         db.close()
 
 
-def _open_session_db_for_profile(profile: Optional[str]):
+def _open_session_db_for_profile(
+    profile: Optional[str],
+    request: Optional[Request] = None,
+):
     """Open a SessionDB for read paths, optionally for another profile.
 
     ``profile`` None/empty → this process's own ``state.db`` (the common,
@@ -5208,16 +5278,16 @@ def _open_session_db_for_profile(profile: Optional[str]):
     ``state.db`` directly so the primary backend can serve cross-profile reads
     (transcripts, detail) without spawning that profile's backend.
     """
-    from hermes_state import SessionDB
-    if not profile:
-        return SessionDB()
-    _name, home = _cron_profile_home(profile)
-    return SessionDB(db_path=Path(home) / "state.db")
+    return _open_session_db(request, profile=profile)
 
 
 @app.get("/api/sessions/{session_id}")
-async def get_session_detail(session_id: str, profile: Optional[str] = None):
-    db = _open_session_db_for_profile(profile)
+async def get_session_detail(
+    request: Request,
+    session_id: str,
+    profile: Optional[str] = None,
+):
+    db = _open_session_db_for_profile(profile, request)
     try:
         sid = db.resolve_session_id(session_id)
         session = db.get_session(sid) if sid else None
@@ -5232,8 +5302,8 @@ async def get_session_detail(session_id: str, profile: Optional[str] = None):
 
 
 @app.get("/api/sessions/{session_id}/latest-descendant")
-async def get_session_latest_descendant(session_id: str):
-    latest, path = _session_latest_descendant(session_id)
+async def get_session_latest_descendant(request: Request, session_id: str):
+    latest, path = _session_latest_descendant(session_id, request=request)
     if not latest:
         raise HTTPException(status_code=404, detail="Session not found")
     return {
@@ -5244,8 +5314,12 @@ async def get_session_latest_descendant(session_id: str):
     }
 
 @app.get("/api/sessions/{session_id}/messages")
-async def get_session_messages(session_id: str, profile: Optional[str] = None):
-    db = _open_session_db_for_profile(profile)
+async def get_session_messages(
+    request: Request,
+    session_id: str,
+    profile: Optional[str] = None,
+):
+    db = _open_session_db_for_profile(profile, request)
     try:
         sid = db.resolve_session_id(session_id)
         if not sid:
@@ -5257,11 +5331,15 @@ async def get_session_messages(session_id: str, profile: Optional[str] = None):
 
 
 @app.delete("/api/sessions/{session_id}")
-async def delete_session_endpoint(session_id: str, profile: Optional[str] = None):
+async def delete_session_endpoint(
+    request: Request,
+    session_id: str,
+    profile: Optional[str] = None,
+):
     # ``profile`` deletes a session belonging to another (local) profile by
     # opening its state.db directly. Remote profiles never reach here — the
     # desktop routes their DELETE to the remote backend. Omit for current/default.
-    db = _open_session_db_for_profile(profile)
+    db = _open_session_db_for_profile(profile, request)
     try:
         if not db.delete_session(session_id):
             raise HTTPException(status_code=404, detail="Session not found")
@@ -5279,14 +5357,14 @@ class SessionRename(BaseModel):
 
 
 @app.patch("/api/sessions/{session_id}")
-async def rename_session_endpoint(session_id: str, body: SessionRename):
+async def rename_session_endpoint(request: Request, session_id: str, body: SessionRename):
     """Update a session: rename (or clear its title) and/or archive it.
 
     ``title`` renames (empty/null clears the title); ``archived`` soft-hides or
     restores the session. Either field may be omitted. ``profile`` targets
     another profile's session.
     """
-    db = _open_session_db_for_profile(body.profile)
+    db = _open_session_db_for_profile(body.profile, request)
     try:
         sid = db.resolve_session_id(session_id)
         if not sid:
@@ -5313,11 +5391,9 @@ async def rename_session_endpoint(session_id: str, body: SessionRename):
 
 
 @app.get("/api/sessions/{session_id}/export")
-async def export_session_endpoint(session_id: str):
+async def export_session_endpoint(request: Request, session_id: str):
     """Export a single session (metadata + messages) as JSON."""
-    from hermes_state import SessionDB
-
-    db = SessionDB()
+    db = _open_session_db(request)
     try:
         sid = db.resolve_session_id(session_id)
         if not sid:
@@ -5336,13 +5412,12 @@ class SessionPrune(BaseModel):
 
 
 @app.post("/api/sessions/prune")
-async def prune_sessions_endpoint(body: SessionPrune):
+async def prune_sessions_endpoint(request: Request, body: SessionPrune):
     """Delete ended sessions older than N days (mirrors `hermes sessions prune`)."""
     if body.older_than_days < 1:
         raise HTTPException(status_code=400, detail="older_than_days must be >= 1")
-    from hermes_state import SessionDB
 
-    db = SessionDB()
+    db = _open_session_db(request)
     try:
         sessions_dir = get_hermes_home() / "sessions"
         removed = db.prune_sessions(
@@ -7393,52 +7468,15 @@ async def update_config_raw(body: RawConfigUpdate):
 
 
 @app.get("/api/analytics/usage")
-async def get_usage_analytics(days: int = 30):
-    from hermes_state import SessionDB
+async def get_usage_analytics(request: Request, days: int = 30):
     from agent.insights import InsightsEngine
 
-    db = SessionDB()
+    db = _open_session_db(request)
     try:
         cutoff = time.time() - (days * 86400)
-        cur = db._conn.execute("""
-            SELECT date(started_at, 'unixepoch') as day,
-                   SUM(input_tokens) as input_tokens,
-                   SUM(output_tokens) as output_tokens,
-                   SUM(cache_read_tokens) as cache_read_tokens,
-                   SUM(reasoning_tokens) as reasoning_tokens,
-                   COALESCE(SUM(estimated_cost_usd), 0) as estimated_cost,
-                   COALESCE(SUM(actual_cost_usd), 0) as actual_cost,
-                   COUNT(*) as sessions,
-                   SUM(COALESCE(api_call_count, 0)) as api_calls
-            FROM sessions WHERE started_at > ?
-            GROUP BY day ORDER BY day
-        """, (cutoff,))
-        daily = [dict(r) for r in cur.fetchall()]
-
-        cur2 = db._conn.execute("""
-            SELECT model,
-                   SUM(input_tokens) as input_tokens,
-                   SUM(output_tokens) as output_tokens,
-                   COALESCE(SUM(estimated_cost_usd), 0) as estimated_cost,
-                   COUNT(*) as sessions,
-                   SUM(COALESCE(api_call_count, 0)) as api_calls
-            FROM sessions WHERE started_at > ? AND model IS NOT NULL
-            GROUP BY model ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC
-        """, (cutoff,))
-        by_model = [dict(r) for r in cur2.fetchall()]
-
-        cur3 = db._conn.execute("""
-            SELECT SUM(input_tokens) as total_input,
-                   SUM(output_tokens) as total_output,
-                   SUM(cache_read_tokens) as total_cache_read,
-                   SUM(reasoning_tokens) as total_reasoning,
-                   COALESCE(SUM(estimated_cost_usd), 0) as total_estimated_cost,
-                   COALESCE(SUM(actual_cost_usd), 0) as total_actual_cost,
-                   COUNT(*) as total_sessions,
-                   SUM(COALESCE(api_call_count, 0)) as total_api_calls
-            FROM sessions WHERE started_at > ?
-        """, (cutoff,))
-        totals = dict(cur3.fetchone())
+        daily = db.analytics_usage_daily(cutoff)
+        by_model = db.analytics_usage_by_model(cutoff)
+        totals = db.analytics_usage_totals(cutoff)
         insights_report = InsightsEngine(db).generate(days=days)
         skills = insights_report.get("skills", {
             "summary": {
@@ -7462,37 +7500,16 @@ async def get_usage_analytics(days: int = 30):
 
 
 @app.get("/api/analytics/models")
-async def get_models_analytics(days: int = 30):
+async def get_models_analytics(request: Request, days: int = 30):
     """Rich per-model analytics for the Models dashboard page.
 
     Returns token/cost/session breakdown per model plus capability metadata
     from models.dev (context window, vision, tools, reasoning, etc.).
     """
-    from hermes_state import SessionDB
-
-    db = SessionDB()
+    db = _open_session_db(request)
     try:
         cutoff = time.time() - (days * 86400)
-
-        cur = db._conn.execute("""
-            SELECT model,
-                   billing_provider,
-                   SUM(input_tokens) as input_tokens,
-                   SUM(output_tokens) as output_tokens,
-                   SUM(cache_read_tokens) as cache_read_tokens,
-                   SUM(reasoning_tokens) as reasoning_tokens,
-                   COALESCE(SUM(estimated_cost_usd), 0) as estimated_cost,
-                   COALESCE(SUM(actual_cost_usd), 0) as actual_cost,
-                   COUNT(*) as sessions,
-                   SUM(COALESCE(api_call_count, 0)) as api_calls,
-                   SUM(tool_call_count) as tool_calls,
-                   MAX(started_at) as last_used_at,
-                   AVG(input_tokens + output_tokens) as avg_tokens_per_session
-            FROM sessions WHERE started_at > ? AND model IS NOT NULL AND model != ''
-            GROUP BY model, billing_provider
-            ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC
-        """, (cutoff,))
-        rows = [dict(r) for r in cur.fetchall()]
+        rows = db.analytics_models_rows(cutoff)
 
         models = []
         for row in rows:
@@ -7531,19 +7548,7 @@ async def get_models_analytics(days: int = 30):
                 "capabilities": caps,
             })
 
-        totals_cur = db._conn.execute("""
-            SELECT COUNT(DISTINCT model) as distinct_models,
-                   SUM(input_tokens) as total_input,
-                   SUM(output_tokens) as total_output,
-                   SUM(cache_read_tokens) as total_cache_read,
-                   SUM(reasoning_tokens) as total_reasoning,
-                   COALESCE(SUM(estimated_cost_usd), 0) as total_estimated_cost,
-                   COALESCE(SUM(actual_cost_usd), 0) as total_actual_cost,
-                   COUNT(*) as total_sessions,
-                   SUM(COALESCE(api_call_count, 0)) as total_api_calls
-            FROM sessions WHERE started_at > ? AND model IS NOT NULL AND model != ''
-        """, (cutoff,))
-        totals = dict(totals_cur.fetchone())
+        totals = db.analytics_models_totals(cutoff)
 
         return {
             "models": models,
@@ -7719,15 +7724,16 @@ def _ws_auth_mode() -> str:
     return "loopback"
 
 
-def _ws_auth_reason(ws: "WebSocket") -> tuple[Optional[str], str]:
-    """Validate WS-upgrade auth; return ``(reason, credential)``.
+def _ws_auth_reason(ws: "WebSocket") -> tuple[Optional[str], str, Optional[str], Optional[str]]:
+    """Validate WS-upgrade auth; return ``(reason, credential, user_id, org_id)``.
 
     ``reason`` is None when the credential is accepted, else a short
     machine-parseable token explaining the rejection (``no_credential``,
     ``token_mismatch``, ``ticket_invalid``, ``internal_invalid``).
     ``credential`` names which credential type was presented (``ticket``,
     ``internal``, ``token``, or ``none``) so the accepted path can log *how*
-    a peer authed, not just that it did.
+    a peer authed, not just that it did. ``user_id`` is set when auth used a
+    browser-minted ticket in gated mode.
 
     Loopback / ``--insecure``: legacy ``?token=<_SESSION_TOKEN>`` query
     parameter, constant-time compared.
@@ -7769,7 +7775,7 @@ def _ws_auth_reason(ws: "WebSocket") -> tuple[Optional[str], str]:
         if internal:
             try:
                 consume_internal_credential(internal)
-                return None, "internal"
+                return None, "internal", None, None
             except TicketInvalid as exc:
                 audit_log(
                     AuditEvent.WS_TICKET_REJECTED,
@@ -7777,15 +7783,17 @@ def _ws_auth_reason(ws: "WebSocket") -> tuple[Optional[str], str]:
                     ip=(ws.client.host if ws.client else ""),
                     path=ws.url.path,
                 )
-                return "internal_invalid", "internal"
+                return "internal_invalid", "internal", None, None
 
         ticket = ws.query_params.get("ticket", "")
         if not ticket:
-            return "no_credential", "none"
+            return "no_credential", "none", None, None
 
         try:
-            consume_ticket(ticket)
-            return None, "ticket"
+            ticket_info = consume_ticket(ticket)
+            user_id = str(ticket_info.get("user_id") or "") or None
+            org_id = str(ticket_info.get("org_id") or "") or None
+            return None, "ticket", user_id, org_id
         except TicketInvalid as exc:
             audit_log(
                 AuditEvent.WS_TICKET_REJECTED,
@@ -7793,14 +7801,14 @@ def _ws_auth_reason(ws: "WebSocket") -> tuple[Optional[str], str]:
                 ip=(ws.client.host if ws.client else ""),
                 path=ws.url.path,
             )
-            return "ticket_invalid", "ticket"
+            return "ticket_invalid", "ticket", None, None
 
     token = ws.query_params.get("token", "")
     if not token:
-        return "no_credential", "none"
+        return "no_credential", "none", None, None
     if hmac.compare_digest(token.encode(), _SESSION_TOKEN.encode()):
-        return None, "token"
-    return "token_mismatch", "token"
+        return None, "token", None, None
+    return "token_mismatch", "token", None, None
 
 
 def _ws_auth_ok(ws: "WebSocket") -> bool:
@@ -7817,6 +7825,8 @@ def _ws_auth_ok(ws: "WebSocket") -> bool:
 def _resolve_chat_argv(
     resume: Optional[str] = None,
     sidecar_url: Optional[str] = None,
+    user_id: Optional[str] = None,
+    tenant_id: Optional[str] = None,
 ) -> tuple[list[str], Optional[str], Optional[dict]]:
     """Resolve the argv + cwd + env for the chat PTY.
 
@@ -7852,10 +7862,21 @@ def _resolve_chat_argv(
     env.setdefault("HERMES_TUI_INLINE", "1")
 
     if resume:
-        latest_resume, _latest_path = _session_latest_descendant(resume)
+        latest_resume, _latest_path = _session_latest_descendant(
+            resume,
+            user_id=user_id,
+            tenant_id=tenant_id,
+        )
         if latest_resume:
             resume = latest_resume
         env["HERMES_TUI_RESUME"] = resume
+
+    if user_id:
+        env["HERMES_USER_ID"] = user_id
+
+    scoped_tenant = str(tenant_id or "").strip()
+    if scoped_tenant:
+        env["HERMES_TENANT_ID"] = scoped_tenant
 
     if sidecar_url:
         env["HERMES_TUI_SIDECAR_URL"] = sidecar_url
@@ -7985,7 +8006,7 @@ async def pty_ws(ws: WebSocket) -> None:
     #     browser banner agree on the cause:
     #       4401 bad credential   4403 host/origin mismatch
     #       4408 peer not allowed  4404 chat disabled
-    auth_reason, cred = _ws_auth_reason(ws)
+    auth_reason, cred, ws_user_id, ws_tenant_id = _ws_auth_reason(ws)
     mode = _ws_auth_mode()
     if auth_reason is not None:
         _log.warning(
@@ -8028,7 +8049,12 @@ async def pty_ws(ws: WebSocket) -> None:
     sidecar_url = _build_sidecar_url(channel) if channel else None
 
     try:
-        argv, cwd, env = _resolve_chat_argv(resume=resume, sidecar_url=sidecar_url)
+        argv, cwd, env = _resolve_chat_argv(
+            resume=resume,
+            sidecar_url=sidecar_url,
+            user_id=ws_user_id,
+            tenant_id=ws_tenant_id,
+        )
     except SystemExit as exc:
         # _make_tui_argv calls sys.exit(1) when node/npm is missing.
         await ws.send_text(f"\r\n\x1b[31mChat unavailable: {exc}\x1b[0m\r\n")
@@ -9283,6 +9309,15 @@ def start_server(
                 if _nous_plugin.LAST_SKIP_REASON:
                     skip_reasons.append(
                         f"  • nous: {_nous_plugin.LAST_SKIP_REASON}"
+                    )
+            except Exception:
+                pass
+            try:
+                from plugins.dashboard_auth import local_accounts as _local_plugin
+
+                if _local_plugin.LAST_SKIP_REASON:
+                    skip_reasons.append(
+                        f"  • local_accounts: {_local_plugin.LAST_SKIP_REASON}"
                     )
             except Exception:
                 pass

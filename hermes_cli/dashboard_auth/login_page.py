@@ -1,8 +1,9 @@
 """Server-rendered /login page.
 
-No React, no JavaScript dependency. Listed providers come from the
-registry; clicking a provider sends a GET to
-``/auth/login?provider=<name>``.
+Minimal JavaScript: password providers wire forms to
+``/auth/password-login``; when multiple providers are registered, a tab
+bar shows one sign-in method at a time (mirrors the React ``LoginPage``).
+OAuth providers send a GET to ``/auth/login?provider=<name>``.
 
 Visual styling mirrors the Nous Research design system (the
 ``@nous-research/ui`` package the React dashboard uses): the same
@@ -187,6 +188,59 @@ _LOGIN_HTML_TEMPLATE = """\
   .provider-list {{
     display: grid;
     gap: 0.75rem;
+  }}
+
+  /* Tab bar — one sign-in method visible at a time when multiple
+     providers are registered. Mirrors the React LoginPage tabs. */
+  .provider-tabs {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-bottom: 1.25rem;
+  }}
+  .tab-trigger {{
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 0.55rem 0.65rem;
+    background: transparent;
+    color: color-mix(in srgb, var(--foreground) 65%, transparent);
+    font-family: 'Collapse', sans-serif;
+    font-weight: 700;
+    font-size: 0.68rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    text-align: center;
+    border: 1px solid var(--hairline);
+    border-radius: 0;
+    cursor: pointer;
+    transition: color 0.12s ease-out, border-color 0.12s ease-out,
+      background 0.12s ease-out;
+  }}
+  .tab-trigger:hover {{
+    color: var(--foreground);
+    border-color: var(--hairline-strong);
+  }}
+  .tab-trigger.active {{
+    color: var(--background-base);
+    background: var(--midground);
+    border-color: var(--midground);
+    box-shadow:
+      inset 1px 1px 0 0 rgba(255, 255, 255, 0.5),
+      inset -1px -1px 0 0 rgba(0, 0, 0, 0.5);
+  }}
+  .tab-trigger:focus-visible {{
+    outline: 2px solid var(--midground);
+    outline-offset: 2px;
+  }}
+  .tab-panels {{
+    display: grid;
+    gap: 0.75rem;
+  }}
+  .tab-panel {{
+    display: none;
+  }}
+  .tab-panel.active {{
+    display: block;
   }}
 
   /* Provider button — mirrors DS Button (default variant):
@@ -406,9 +460,8 @@ auth gate (not recommended on untrusted networks).</p>
 # least one ``supports_password`` provider is listed (OAuth-only login
 # pages stay script-free, preserving the no-JS contract for that case).
 #
-# Plain string (NOT run through ``str.format``), so braces are literal —
-# do not double them. A single delegated submit handler covers all forms;
-# the provider name is read from the form's ``data-provider`` attribute.
+# Plain strings (NOT run through ``str.format``), so braces are literal —
+# do not double them.
 _PASSWORD_FORM_SCRIPT = """\
 <script>
 (function () {
@@ -454,6 +507,34 @@ _PASSWORD_FORM_SCRIPT = """\
 </script>
 """
 
+_TAB_SWITCH_SCRIPT = """\
+<script>
+(function () {
+  var tabs = document.querySelector('.provider-tabs');
+  if (!tabs) return;
+  var triggers = tabs.querySelectorAll('.tab-trigger');
+  var panels = document.querySelectorAll('.tab-panel');
+  function activate(id) {
+    for (var i = 0; i < triggers.length; i++) {
+      var on = triggers[i].getAttribute('data-tab') === id;
+      triggers[i].classList.toggle('active', on);
+      triggers[i].setAttribute('aria-selected', on ? 'true' : 'false');
+    }
+    for (var j = 0; j < panels.length; j++) {
+      panels[j].classList.toggle(
+        'active', panels[j].getAttribute('data-tab') === id
+      );
+    }
+  }
+  for (var k = 0; k < triggers.length; k++) {
+    triggers[k].addEventListener('click', function () {
+      activate(this.getAttribute('data-tab'));
+    });
+  }
+})();
+</script>
+"""
+
 
 def render_login_html(*, next_path: str = "") -> str:
     """Return the full HTML for ``GET /login``.
@@ -479,26 +560,83 @@ def render_login_html(*, next_path: str = "") -> str:
     else:
         next_qs = ""
 
-    buttons = []
+    show_tabs = len(providers) > 1
+    panels: list[str] = []
     needs_password_script = False
-    for p in providers:
+    for i, p in enumerate(providers):
         if getattr(p, "supports_password", False):
             needs_password_script = True
-            buttons.append(_render_password_form(p, next_path))
-        else:
-            buttons.append(
-                f'      <a class="provider-btn" '
-                f'href="/auth/login?provider={html.escape(p.name, quote=True)}{next_qs}">'
-                f'Sign in with {html.escape(p.display_name)}</a>'
+            content = _render_password_form(
+                p, next_path, show_form_title=not show_tabs,
             )
-    script = _PASSWORD_FORM_SCRIPT if needs_password_script else ""
+        else:
+            content = _render_oauth_button(p, next_qs, show_label=not show_tabs)
+        if show_tabs:
+            active = " active" if i == 0 else ""
+            pname = html.escape(p.name, quote=True)
+            panels.append(
+                f'      <div class="tab-panel{active}" role="tabpanel" '
+                f'data-tab="{pname}">\n{content}\n      </div>'
+            )
+        else:
+            panels.append(f"      {content}")
+
+    if show_tabs:
+        triggers = _render_tab_triggers(providers)
+        provider_buttons = (
+            f"{triggers}\n"
+            f'      <div class="tab-panels">\n'
+            f"{chr(10).join(panels)}\n"
+            f"      </div>"
+        )
+    else:
+        provider_buttons = "\n".join(panels)
+
+    scripts: list[str] = []
+    if needs_password_script:
+        scripts.append(_PASSWORD_FORM_SCRIPT)
+    if show_tabs:
+        scripts.append(_TAB_SWITCH_SCRIPT)
+    script = "".join(scripts)
     return _LOGIN_HTML_TEMPLATE.format(
-        provider_buttons="\n".join(buttons),
+        provider_buttons=provider_buttons,
         password_script=script,
     )
 
 
-def _render_password_form(provider, next_path: str) -> str:
+def _render_tab_triggers(providers) -> str:
+    """Tab labels for multi-provider login — first provider is active."""
+    lines = ['      <div class="provider-tabs" role="tablist">']
+    for i, p in enumerate(providers):
+        pname = html.escape(p.name, quote=True)
+        plabel = html.escape(p.display_name)
+        active = " active" if i == 0 else ""
+        selected = "true" if i == 0 else "false"
+        lines.append(
+            f'        <button type="button" class="tab-trigger{active}" '
+            f'role="tab" data-tab="{pname}" aria-selected="{selected}">'
+            f'{plabel}</button>'
+        )
+    lines.append("      </div>")
+    return "\n".join(lines)
+
+
+def _render_oauth_button(
+    provider, next_qs: str, *, show_label: bool = True,
+) -> str:
+    """OAuth redirect anchor for a non-password provider."""
+    pname = html.escape(provider.name, quote=True)
+    plabel = html.escape(provider.display_name)
+    label = f"Sign in with {plabel}" if show_label else "Continue"
+    return (
+        f'<a class="provider-btn" '
+        f'href="/auth/login?provider={pname}{next_qs}">{label}</a>'
+    )
+
+
+def _render_password_form(
+    provider, next_path: str, *, show_form_title: bool = True,
+) -> str:
     """Render a username/password form for a ``supports_password`` provider.
 
     The form is wired by :data:`_PASSWORD_FORM_SCRIPT` (a single delegated
@@ -508,14 +646,22 @@ def _render_password_form(provider, next_path: str) -> str:
     defence in depth. The provider ``name`` is emitted in a ``data-``
     attribute (not a hidden input) so the script reads it without trusting
     form-field ordering.
+
+    When multiple providers are shown as tabs, ``show_form_title`` is False
+    — the tab label carries the provider name instead.
     """
     pname = html.escape(provider.name, quote=True)
     plabel = html.escape(provider.display_name)
     safe_next = html.escape(next_path, quote=True) if next_path else ""
-    return (
-        f'      <form class="provider-form" data-provider="{pname}" '
-        f'autocomplete="on">\n'
+    title_line = (
         f'        <div class="form-title">Sign in with {plabel}</div>\n'
+        if show_form_title
+        else ""
+    )
+    return (
+        f'<form class="provider-form" data-provider="{pname}" '
+        f'autocomplete="on">\n'
+        f'{title_line}'
         f'        <input type="hidden" name="next" value="{safe_next}">\n'
         f'        <label class="field">\n'
         f'          <span class="field-label">Username</span>\n'
